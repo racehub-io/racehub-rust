@@ -131,7 +131,7 @@ impl TelemetryRecorder {
         self.total_bytes += (8 + 1 + 4 + compressed_data.len()) as u64; // header + data
         
         // Every 100 packets, flush to disk to prevent data loss
-        if self.packet_count % 100 == 0 {
+        if self.packet_count.is_multiple_of(100) {
             writer.flush()?;
         }
         

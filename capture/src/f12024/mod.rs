@@ -211,10 +211,11 @@ impl TelemetryCapture {
         // Handle database operations
         if let Ok(mut db) = crate::db::DB.lock() {
             // Initialize database with same filename if this is a new session
-            if new_session && db_filename.is_some() {
-                if let Err(e) = db.initialize_db(&db_filename.unwrap()) {
-                    eprintln!("Failed to initialize database: {}", e);
-                }
+            if new_session
+                && let Some(db_filename) = db_filename
+                && let Err(e) = db.initialize_db(&db_filename)
+            {
+                eprintln!("Failed to initialize database: {}", e);
             }
             
             // Process the frame data
@@ -224,12 +225,11 @@ impl TelemetryCapture {
             
             // Process telemetry data
             let provider = F12024Provider;
-            if let Ok(car_data) = provider.get_car_telemetry(packet) {
-                if !car_data.is_empty() {
-                    if let Err(e) = db.update_frame_with_telemetry(frame_id, car_data) {
-                        eprintln!("Failed to update frame with telemetry: {}", e);
-                    }
-                }
+            if let Ok(car_data) = provider.get_car_telemetry(packet)
+                && !car_data.is_empty()
+                && let Err(e) = db.update_frame_with_telemetry(frame_id, car_data)
+            {
+                eprintln!("Failed to update frame with telemetry: {}", e);
             }
         }
     }
@@ -266,11 +266,9 @@ impl TelemetryCapture {
                             match F1TelemetryPacket::from_bytes(&raw_data) {
                                 Ok(packet) => {
                                     // Check session_id and skip processing if it's 0
-                                    if let Some(session_id) = F12024Metadata::get_session_id(&packet) {
-                                        if session_id == 0 {
-                                            // Skip processing for session_id == 0
-                                            continue;
-                                        }
+                                    if F12024Metadata::get_session_id(&packet) == Some(0) {
+                                        // Skip processing for session_id == 0
+                                        continue;
                                     }
                                     
                                     if tx.send((packet, raw_data)).await.is_err() {
@@ -305,16 +303,16 @@ impl TelemetryCapture {
         }
         
         // Make sure database and recorder are properly flushed and closed
-        if let Ok(mut db) = crate::db::DB.lock() {
-            if let Err(e) = db.flush_and_close() {
-                eprintln!("Error flushing database: {}", e);
-            }
+        if let Ok(mut db) = crate::db::DB.lock()
+            && let Err(e) = db.flush_and_close()
+        {
+            eprintln!("Error flushing database: {}", e);
         }
         
-        if let Ok(mut recorder) = crate::recorder::RECORDER.lock() {
-            if let Err(e) = recorder.finalize() {
-                eprintln!("Error finalizing recorder: {}", e);
-            }
+        if let Ok(mut recorder) = crate::recorder::RECORDER.lock()
+            && let Err(e) = recorder.finalize()
+        {
+            eprintln!("Error finalizing recorder: {}", e);
         }
         
         println!("Telemetry capture shutdown complete.");

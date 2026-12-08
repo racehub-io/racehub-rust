@@ -6,6 +6,8 @@ mod generated {
     pub mod iracing {
         include!("generated/iracing.rs");
     }
+    // prost-build emits empty doc comments for bare `//` comments in rfactor2.proto.
+    #[allow(clippy::empty_docs)]
     pub mod rfactor2 {
         include!("generated/r_factor2_udp_broadcaster.rs");
     }
