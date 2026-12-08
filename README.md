@@ -182,8 +182,8 @@ Standard output contains one JSON event per line:
 | Event | Meaning |
 | --- | --- |
 | `ready` | The UDP socket and recording are ready. Includes ID, simulator, scope, and actual port. |
-| `status` | Reports `received`, `rejected`, `dropped`, `rows`, and an error if present. |
-| `sample` | A preview of at most 22 actual rows, at most twice per second. |
+| `status` | Reports `received`, `rejected`, `dropped`, `rows`, `previewDropped`, preview limits, and an error if present. |
+| `sample` | Coalesced actual rows. Each serialized message is at most 128 KiB. A 500 ms flush can emit several messages. |
 | `complete` | Files are completed. Includes compact session metadata. Read `session.json` for the full part list. |
 | `error` | A command or process error. |
 
@@ -193,6 +193,19 @@ Standard output contains one JSON event per line:
 It cannot count packets lost before the receive call in the network or operating system.
 `rows` counts projected telemetry rows, not packets.
 One packet can produce several driver rows, or no rows.
+
+The preview cache keeps at most 512 participant and packet-family keys.
+It retains the latest actual row for each key and drains every 500 ms.
+It does not merge channels or change source measurements and times.
+This is a coalesced display stream, not source-rate telemetry.
+The web server forwards at most 512 rows per sample message and retains its 256 KiB native IPC guard.
+
+`previewDropped` counts rows omitted from the preview because its key cache was full or a row exceeded the message budget.
+Normal replacement of an earlier row for the same key is not a preview drop.
+This diagnostic differs from writer-queue `dropped` and cannot measure upstream packet loss.
+Raw packet and Parquet writes remain independent of these preview omissions.
+The native and Node integration checks use unchanged actual F1 fixture packets.
+They do not establish live acceptance for all three games or browser cockpit acceptance.
 
 Check status errors and the final manifest's `error` field as well as the process exit code.
 A completed recording can contain an error and still have usable rows.

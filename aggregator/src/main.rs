@@ -7,6 +7,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use fs2::FileExt;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
@@ -155,6 +156,9 @@ fn prepare(output: &Output) -> Result<(File, String)> {
     ))
 }
 
+const PREVIEW_ROWS: usize = 512;
+const PREVIEW_BYTES: usize = 128 * 1024;
+
 #[derive(Default)]
 struct Counters {
     received: AtomicU64,
@@ -162,11 +166,37 @@ struct Counters {
     dropped: AtomicU64,
     rows: AtomicU64,
     error: Mutex<Option<String>>,
-    preview: Mutex<Vec<TelemetryRow>>,
+    preview: Mutex<BTreeMap<(String, Option<u64>), TelemetryRow>>,
+    preview_dropped: AtomicU64,
 }
 impl Counters {
     fn status(&self) -> Value {
-        json!({"event":"status","received":self.received.load(Ordering::Relaxed),"rejected":self.rejected.load(Ordering::Relaxed),"dropped":self.dropped.load(Ordering::Relaxed),"rows":self.rows.load(Ordering::Relaxed),"error":self.error.lock().unwrap().clone(),"captureRate":"source","queueCapacity":1024})
+        json!({"event":"status","received":self.received.load(Ordering::Relaxed),"rejected":self.rejected.load(Ordering::Relaxed),"dropped":self.dropped.load(Ordering::Relaxed),"rows":self.rows.load(Ordering::Relaxed),"error":self.error.lock().unwrap().clone(),"captureRate":"source","queueCapacity":1024,"previewCapacity":PREVIEW_ROWS,"previewEventBytes":PREVIEW_BYTES,"previewDropped":self.preview_dropped.load(Ordering::Relaxed)})
+    }
+    fn take_preview(&self, byte_limit: usize) -> Vec<Value> {
+        let rows = std::mem::take(&mut *self.preview.lock().unwrap());
+        let mut batches = Vec::new();
+        let mut batch = Vec::new();
+        let framing = br#"{"event":"sample","rows":[]}"#.len();
+        let mut bytes = framing;
+        for row in rows.into_values() {
+            let size = serde_json::to_vec(&row).unwrap().len();
+            if framing + size > byte_limit {
+                self.preview_dropped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            if !batch.is_empty() && bytes + size + 1 > byte_limit {
+                batches.push(json!({"event":"sample","rows":batch}));
+                batch = Vec::new();
+                bytes = framing;
+            }
+            bytes += size + usize::from(!batch.is_empty());
+            batch.push(row);
+        }
+        if !batch.is_empty() {
+            batches.push(json!({"event":"sample","rows":batch}));
+        }
+        batches
     }
     fn error(&self, error: impl ToString) {
         *self.error.lock().unwrap() = Some(error.to_string());
@@ -285,12 +315,21 @@ impl Recording {
             }
             self.storage.append(&row)?;
             self.counters.rows.fetch_add(1, Ordering::Relaxed);
-            if preview.len() < 22 {
-                preview.push(row);
-            }
+            preview.push(row);
         }
         if !preview.is_empty() {
-            *self.counters.preview.lock().unwrap() = preview;
+            let mut pending = self.counters.preview.lock().unwrap();
+            for row in preview {
+                let participant = row["participantId"].as_str().unwrap().to_owned();
+                let key = (participant, row.get("packetId").and_then(Value::as_u64));
+                if pending.len() < PREVIEW_ROWS || pending.contains_key(&key) {
+                    pending.insert(key, row);
+                } else {
+                    self.counters
+                        .preview_dropped
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
         Ok(())
     }
@@ -386,7 +425,7 @@ async fn capture(options: Capture) -> Result<()> {
             _=tokio::signal::ctrl_c()=>break,
             _= &mut terminate=>break,
             completed=&mut worker=>{result=Some(completed??);break;}
-            _=interval.tick()=>{emit(counters.status());let rows=std::mem::take(&mut *counters.preview.lock().unwrap());if !rows.is_empty(){emit(json!({"event":"sample","rows":rows}));}}
+            _=interval.tick()=>{emit(counters.status());for batch in counters.take_preview(PREVIEW_BYTES){emit(batch);}}
         }
     }
     if let Some(error) = &queue_error {
@@ -641,15 +680,143 @@ mod tests {
         feed(&mut recording, excluded)?;
         feed(&mut recording, status)?;
         let preview = counters.preview.lock().unwrap();
-        assert_eq!(preview[0]["packetId"], 7);
+        let status = preview.values().find(|row| row["packetId"] == 7).unwrap();
         assert_eq!(
-            preview[0]["lap_source_time"],
+            status["lap_source_time"],
             lap["parsed"]["m_header"]["m_sessionTime"]
         );
-        assert!(preview[0].contains_key("lap_number"));
+        assert!(status.contains_key("lap_number"));
         drop(preview);
         recording.finish(None)?;
         drop(_lock);
+        fs::remove_dir_all(output.output_dir)?;
+        Ok(())
+    }
+    #[test]
+    fn preview_keeps_actual_packet_families_and_saved_measurements() -> Result<()> {
+        use arrow_array::Array;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        let mut output = output();
+        output.scope = Scope::All;
+        let (lock, id) = prepare(&output)?;
+        let counters = Arc::new(Counters::default());
+        let records = records();
+        let telemetry = records
+            .iter()
+            .find(|record| record["packetID"] == "carTelemetry")
+            .unwrap();
+        let uid = telemetry["parsed"]["m_header"]["m_sessionUID"]
+            .as_str()
+            .unwrap();
+        let mut recording = Recording::new("f1", &output, &id, counters.clone(), None)?;
+        let mut decoder = Decoder::new("f1").unwrap();
+        let mut expected = Vec::new();
+        for name in ["carTelemetry", "participants", "lapData", "carStatus"] {
+            let record = records
+                .iter()
+                .find(|record| {
+                    record["packetID"] == name
+                        && record["parsed"]["m_header"]["m_sessionUID"] == uid
+                })
+                .unwrap();
+            expected.extend(decoder.decode(&bytes(record)).unwrap().rows);
+            feed(&mut recording, record)?;
+        }
+        assert_eq!(recording.storage.rows, expected.len() as u64);
+        let byte_limit = expected
+            .iter()
+            .map(|row| serde_json::to_vec(row).unwrap().len())
+            .max()
+            .unwrap()
+            + br#"{"event":"sample","rows":[]}"#.len();
+        assert!(byte_limit < PREVIEW_BYTES);
+        let batches = counters.take_preview(byte_limit);
+        assert!(batches.len() > 1);
+        let rows: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| batch["rows"].as_array().unwrap())
+            .collect();
+        assert!(rows.len() > 22);
+        assert_eq!(rows.len(), expected.len());
+        for row in &expected {
+            assert!(rows.iter().any(|value| value.as_object() == Some(row)));
+        }
+        for batch in &batches {
+            assert!(serde_json::to_vec(batch)?.len() <= byte_limit);
+            assert!(batch["rows"].as_array().unwrap().len() <= PREVIEW_ROWS);
+        }
+        let driving = rows.iter().find(|row| row["packetId"] == 6).unwrap();
+        assert_eq!(
+            driving["sessionTime"],
+            telemetry["parsed"]["m_header"]["m_sessionTime"]
+        );
+        assert!(driving.get("lap_source_time").is_none());
+        assert!(
+            rows.iter()
+                .filter(|row| row["packetId"] == 7)
+                .all(|row| row.get("speed").is_none())
+        );
+        assert!(counters.take_preview(PREVIEW_BYTES).is_empty());
+        assert_eq!(counters.preview_dropped.load(Ordering::Relaxed), 0);
+        recording.finish(None)?;
+        let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(
+            output.output_dir.join("part-000001.parquet"),
+        )?)?;
+        assert_eq!(
+            builder.metadata().file_metadata().num_rows(),
+            expected.len() as i64
+        );
+        let mut stored = Vec::new();
+        for batch in builder.build()? {
+            let batch = batch?;
+            for index in 0..batch.num_rows() {
+                let mut row = TelemetryRow::new();
+                for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
+                    if column.is_null(index) {
+                        continue;
+                    }
+                    let value = match field.data_type() {
+                        arrow_schema::DataType::Float64 => json!(
+                            column
+                                .as_any()
+                                .downcast_ref::<arrow_array::Float64Array>()
+                                .unwrap()
+                                .value(index)
+                        ),
+                        arrow_schema::DataType::Utf8 => json!(
+                            column
+                                .as_any()
+                                .downcast_ref::<arrow_array::StringArray>()
+                                .unwrap()
+                                .value(index)
+                        ),
+                        arrow_schema::DataType::Boolean => json!(
+                            column
+                                .as_any()
+                                .downcast_ref::<arrow_array::BooleanArray>()
+                                .unwrap()
+                                .value(index)
+                        ),
+                        kind => panic!("Unexpected stored column type: {kind:?}"),
+                    };
+                    row.insert(field.name().clone(), value);
+                }
+                stored.push(row);
+            }
+        }
+        assert_eq!(stored.len(), expected.len());
+        for row in &expected {
+            assert!(stored.iter().any(|saved| saved.len() == row.len()
+                && row.iter().all(|(key, value)| {
+                    let actual = saved.get(key);
+                    if value.is_number() {
+                        actual.and_then(Value::as_f64) == value.as_f64()
+                    } else {
+                        actual == Some(value)
+                    }
+                })));
+        }
+        drop(lock);
         fs::remove_dir_all(output.output_dir)?;
         Ok(())
     }
