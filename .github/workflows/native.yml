@@ -17,3 +17,14 @@ jobs:
       - run: cargo +stable build --workspace --locked
       - run: cargo +stable test --workspace --locked
       - run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
+  windows-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable build --release --locked -p aggregator
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: aggregator-windows-x64
+          path: target/release/aggregator.exe
+          if-no-files-found: error
