@@ -377,7 +377,7 @@ async fn capture(options: Capture) -> Result<()> {
         std::future::pending::<()>().await;
     };
     tokio::pin!(terminate);
-    let mut worker = tokio::task::spawn_blocking(move || -> Result<Value> {
+    let mut worker = tokio::task::spawn_blocking(move || -> Result<(Recording, Option<String>)> {
         let mut error = None;
         while let Some((time, bytes)) = receiver.blocking_recv() {
             if error.is_some() {
@@ -390,7 +390,7 @@ async fn capture(options: Capture) -> Result<()> {
                 receiver.close();
             }
         }
-        recording.finish(error.as_deref())
+        Ok((recording, error))
     });
     emit(
         json!({"event":"ready","port":socket.local_addr()?.port(),"id":id,"simulator":simulator,"scope":options.output.scope.name(),"captureRate":"source","queueCapacity":1024,"rowGroupRows":storage::GROUP_ROWS}),
@@ -408,11 +408,11 @@ async fn capture(options: Capture) -> Result<()> {
                 counters.received.fetch_add(1,Ordering::Relaxed);
                 if length>raw::MAX_PACKET {counters.rejected.fetch_add(1,Ordering::Relaxed);continue;}
                 if let Err(error)=sender.try_send((timestamp(),bytes[..length].to_vec())) {
+                    if matches!(error, mpsc::error::TrySendError::Closed(_)) {
+                        break;
+                    }
                     counters.dropped.fetch_add(1,Ordering::Relaxed);
-                    queue_error=Some(match error {
-                        mpsc::error::TrySendError::Full(_)=>"The native packet queue is full. Capture stopped. The source rate exceeded disk or decoder throughput.".into(),
-                        mpsc::error::TrySendError::Closed(_)=>counters.error.lock().unwrap().clone().unwrap_or_else(||"The native writer stopped before it could accept a packet.".into()),
-                    });
+                    queue_error=Some("The native packet queue is full. Capture stopped. The source rate exceeded disk or decoder throughput.".into());
                     break;
                 }
             }
@@ -428,42 +428,21 @@ async fn capture(options: Capture) -> Result<()> {
             _=interval.tick()=>{emit(counters.status());for batch in counters.take_preview(PREVIEW_BYTES){emit(batch);}}
         }
     }
-    if let Some(error) = &queue_error {
-        counters.error(error);
-    }
     drop(socket);
     drop(sender);
-    let mut session = match result {
+    let (recording, source_error) = match result {
         Some(value) => value,
         None => worker.await??,
     };
-    if let Some(error) = queue_error {
-        session["error"] = json!(&error);
-        let path = options.output.output_dir.join("session.json");
-        let mut metadata: Value = serde_json::from_reader(File::open(&path)?)?;
-        metadata["error"] = json!(&error);
-        atomic_json(&path, &metadata)?;
+    let error = source_error.or(queue_error);
+    if let Some(error) = &error {
+        counters.error(error);
     }
+    let session = tokio::task::spawn_blocking(move || recording.finish(error.as_deref())).await??;
     emit(counters.status());
     emit(json!({"event":"complete","session":session,"manifest":"session.json"}));
     Ok(())
 }
-fn atomic_json(path: &Path, value: &Value) -> Result<()> {
-    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)?;
-    serde_json::to_writer(&mut file, value)?;
-    file.flush()?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(temp, path)?;
-    #[cfg(unix)]
-    File::open(path.parent().unwrap())?.sync_all()?;
-    Ok(())
-}
-
 fn fixture_packets(path: &Path, mut packet: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
     let mut reader = BufReader::new(File::open(path)?);
     let mut line = Vec::new();
