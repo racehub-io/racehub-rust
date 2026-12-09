@@ -2,6 +2,8 @@ mod f12024;
 mod db;
 mod telemetry;
 mod recorder;
+pub mod native;
+pub mod protocols;
 
 use std::ffi::c_void;
 use std::panic::catch_unwind;
@@ -105,10 +107,10 @@ pub extern "C" fn destroy_telemetry_capture(handle: *mut TelemetryCaptureHandle)
         }
         
         // Finalize telemetry recordings
-        if let Ok(mut recorder) = RECORDER.lock() {
-            if let Err(e) = recorder.finalize() {
-                eprintln!("Error finalizing telemetry recording: {:?}", e);
-            }
+        if let Ok(mut recorder) = RECORDER.lock()
+            && let Err(e) = recorder.finalize()
+        {
+            eprintln!("Error finalizing telemetry recording: {:?}", e);
         }
         
         // Always flush and close the DB when destroying a telemetry capture
@@ -118,9 +120,9 @@ pub extern "C" fn destroy_telemetry_capture(handle: *mut TelemetryCaptureHandle)
 
 #[unsafe(no_mangle)]
 pub extern "C" fn flush_and_close_db() {
-    if let Ok(mut db) = DB.lock() {
-        if let Err(e) = db.flush_and_close() {
-            eprintln!("Error flushing and closing database: {}", e);
-        }
+    if let Ok(mut db) = DB.lock()
+        && let Err(e) = db.flush_and_close()
+    {
+        eprintln!("Error flushing and closing database: {}", e);
     }
 }

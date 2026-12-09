@@ -42,10 +42,10 @@ impl DbHandler {
         let conn = Connection::open(db_path)?;
         
         // Set performance-oriented PRAGMAs
-        conn.pragma_update(None, "journal_mode", &"WAL")?;
-        conn.pragma_update(None, "temp_store", &"MEMORY")?;
-        conn.pragma_update(None, "cache_size", &"10000")?;
-        conn.pragma_update(None, "synchronous", &"NORMAL")?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "cache_size", "10000")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         
         // Create the telemetry table
         conn.execute(
@@ -267,12 +267,11 @@ impl DbHandler {
             return Ok(());
         }
 
-        if let Some(current_frame) = self.current_frame {
-            if current_frame != frame_id {
-                if let (Some(sid), Some(st)) = (self.session_id, self.session_time) {
-                    self.write_frame_to_db(sid, st, current_frame)?;
-                }
-            }
+        if let Some(current_frame) = self.current_frame
+            && current_frame != frame_id
+            && let (Some(sid), Some(st)) = (self.session_id, self.session_time)
+        {
+            self.write_frame_to_db(sid, st, current_frame)?;
         }
         
         self.current_frame = Some(frame_id);
@@ -293,8 +292,8 @@ impl DbHandler {
 
         // Force a full checkpoint and switch back to DELETE mode to cleanup WAL files
         let conn = self.conn.as_mut().unwrap();
-        conn.pragma_update(None, "wal_checkpoint", &"TRUNCATE")?;
-        conn.pragma_update(None, "journal_mode", &"DELETE")?;
+        conn.pragma_update(None, "wal_checkpoint", "TRUNCATE")?;
+        conn.pragma_update(None, "journal_mode", "DELETE")?;
         
         Ok(())
     }
@@ -307,18 +306,19 @@ impl Drop for DbHandler {
         }
         
         // First try to write any pending frame
-        if let (Some(frame_id), Some(sid), Some(st)) = (self.current_frame, self.session_id, self.session_time) {
-            if let Err(e) = self.write_frame_to_db(sid, st, frame_id) {
-                eprintln!("Error writing final frame to database: {}", e);
-            }
+        if let (Some(frame_id), Some(sid), Some(st)) =
+            (self.current_frame, self.session_id, self.session_time)
+            && let Err(e) = self.write_frame_to_db(sid, st, frame_id)
+        {
+            eprintln!("Error writing final frame to database: {}", e);
         }
 
         // Then try to properly close the WAL mode
         let conn = self.conn.as_mut().unwrap();
-        if let Err(e) = conn.pragma_update(None, "wal_checkpoint", &"TRUNCATE") {
+        if let Err(e) = conn.pragma_update(None, "wal_checkpoint", "TRUNCATE") {
             eprintln!("Error checkpointing WAL: {}", e);
         }
-        if let Err(e) = conn.pragma_update(None, "journal_mode", &"DELETE") {
+        if let Err(e) = conn.pragma_update(None, "journal_mode", "DELETE") {
             eprintln!("Error switching journal mode: {}", e);
         }
     }
